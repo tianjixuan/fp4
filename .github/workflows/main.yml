@@ -1,1 +1,366 @@
+name: RevScan (Reverse Proxy Shard Runner)
 
+on:
+  workflow_dispatch:
+    inputs:
+      shards_preset:
+        description: '分片机器'
+        required: true
+        type: choice
+        options:
+          - '20 台机器 (满血并发，推荐)'
+          - '8 台机器 (极速并发)'
+          - '4 台机器 (小规模测试)'
+          - 'custom (自定义台数)'
+        default: '20 台机器 (满血并发，推荐)'
+      custom_shards:
+        description: '自定义分片机器数 (选 custom 时生效)'
+        required: false
+        default: '20'
+      shard_group:
+        description: '本次执行分组'
+        required: true
+        type: choice
+        options:
+          - '1'
+          - '2'
+          - '3'
+          - '4'
+          - '5'
+          - 'all'
+        default: '1'
+      scan_mode:
+        description: '扫描模式'
+        required: true
+        type: choice
+        options:
+          - 'cf (Cloudflare 官方/Anycast 节点优选，默认推荐)'
+          - 'proxyip (Workers/VLESS 第三方 ProxyIP 专测)'
+          - 'custom (通用自定义反代模式)'
+        default: 'cf (Cloudflare 官方/Anycast 节点优选，默认推荐)'
+      port_mode:
+        description: '端口模式'
+        required: true
+        type: choice
+        options:
+          - '加密端口 (默认推荐: 443, 8443等 TLS 端口)'
+          - '标准端口 (13个全部端口)'
+          - '明文端口 (80等纯 HTTP 端口)'
+          - '自定义端口'
+        default: '加密端口 (默认推荐: 443, 8443等 TLS 端口)'
+      custom_ports:
+        description: '自定义端口 (选自定义端口时生效)'
+        required: false
+        default: ''
+      host:
+        description: '反代测试域名 (默认留空自适应: cf 模式默认 cloudflare.com)'
+        required: false
+        default: ''
+      concur:
+        description: '深度探测并发数 (-c)'
+        required: false
+        default: '300'
+      ping_concur:
+        description: 'TCPing 预筛并发数 (-p)'
+        required: false
+        default: '2000'
+      ping_timeout:
+        description: 'TCPing 超时秒数 (-pt，保留 1s 首包重传窗口)'
+        required: false
+        default: '1.3'
+      http_timeout:
+        description: 'HTTP/TLS 探测超时秒数 (-t)'
+        required: false
+        default: '3'
+      save_mode:
+        description: '结果写回私库策略'
+        required: true
+        type: choice
+        options:
+          - 'merge (合并去重)'
+          - 'overwrite (覆盖最新)'
+        default: 'merge (合并去重)'
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  generate-matrix:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.calc-matrix.outputs.matrix }}
+      total_shards: ${{ steps.calc-matrix.outputs.total_shards }}
+      group_label: ${{ steps.calc-matrix.outputs.group_label }}
+
+    steps:
+      - name: Calculate Shard Matrix
+        id: calc-matrix
+        env:
+          INPUT_PRESET: ${{ github.event.inputs.shards_preset }}
+          INPUT_CUSTOM: ${{ github.event.inputs.custom_shards }}
+          INPUT_GROUP: ${{ github.event.inputs.shard_group }}
+        run: |
+          python3 - <<'EOF'
+          import json
+          import os
+          import re
+
+          preset = os.environ.get("INPUT_PRESET", "")
+          custom = os.environ.get("INPUT_CUSTOM", "100").strip()
+          group_raw = os.environ.get("INPUT_GROUP", "1").strip()
+
+          if "custom" in preset:
+              try:
+                  shards = int(custom)
+              except ValueError:
+                  shards = 20
+          else:
+              m = re.search(r'(\d+)', preset)
+              shards = int(m.group(1)) if m else 20
+
+          shards = max(1, min(100, shards))
+
+          if group_raw.startswith("all"):
+              start_idx = 0
+              end_idx = shards
+              group_label = f"all (全部分片 #1~#{shards}, 共 {shards} 台)"
+          else:
+              gm = re.match(r'^(\d+)', group_raw)
+              group_num = int(gm.group(1)) if gm else 1
+              group_num = max(1, min(5, group_num))
+              start_idx = (group_num - 1) * 20
+              if start_idx >= shards:
+                  raise SystemExit(
+                      f"❌ 错误: 当前总分片数为 {shards}，不存在第 {group_num} 组 (分片 #{start_idx + 1} 起)！请调大总分片数或选择更小的组号。"
+                  )
+              end_idx = min(shards, start_idx + 20)
+              group_label = f"第 {group_num} 组 (分片 #{start_idx + 1}~#{end_idx}, 本次 {end_idx - start_idx} 台)"
+
+          shard_list = list(range(start_idx, end_idx))
+          print(f"[*] 总分片数: {shards} | {group_label}")
+
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write(f"matrix={json.dumps(shard_list)}\n")
+              f.write(f"total_shards={shards}\n")
+              f.write(f"group_label={group_label}\n")
+          EOF
+
+  scan-matrix:
+    needs: generate-matrix
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.generate-matrix.outputs.matrix) }}
+
+    steps:
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+
+      - name: Checkout Private Repository
+        env:
+          MY_PAT: ${{ secrets.MY_PAT }}
+          PRIVATE_REPO: ${{ secrets.PRIVATE_REPO }}
+        run: |
+          if [ -z "$MY_PAT" ] || [ -z "$PRIVATE_REPO" ]; then
+            echo "❌ 错误: 必须在公开仓库 Settings -> Secrets 中配置 MY_PAT 与 PRIVATE_REPO！"
+            exit 1
+          fi
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$MY_PAT" | base64 -w0)"
+          git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" clone --depth 1 "https://github.com/${PRIVATE_REPO}.git" private_vault
+          cp private_vault/rev_scan.go ./
+          cp private_vault/ip.txt ./
+          [ -f private_vault/go.mod ] && cp private_vault/go.mod ./ || go mod init revscan
+          rm -rf private_vault
+
+      - name: Build and Run Reverse Scanner
+        env:
+          SHARD_INDEX: ${{ matrix.shard }}
+          SHARD_TOTAL: ${{ needs.generate-matrix.outputs.total_shards }}
+          INPUT_SCAN_MODE: ${{ github.event.inputs.scan_mode }}
+          INPUT_PORT_MODE: ${{ github.event.inputs.port_mode }}
+          INPUT_CUSTOM_PORTS: ${{ github.event.inputs.custom_ports }}
+          INPUT_HOST: ${{ github.event.inputs.host }}
+          INPUT_CONCUR: ${{ github.event.inputs.concur }}
+          INPUT_PING_CONCUR: ${{ github.event.inputs.ping_concur }}
+          INPUT_PING_TIMEOUT: ${{ github.event.inputs.ping_timeout }}
+          INPUT_HTTP_TIMEOUT: ${{ github.event.inputs.http_timeout }}
+        run: |
+          # 依据模式设置 (默认优先 cf 模式)
+          if [[ "$INPUT_SCAN_MODE" == *"proxyip"* ]]; then
+            SCAN_MODE="proxyip"
+          elif [[ "$INPUT_SCAN_MODE" == *"custom"* ]]; then
+            SCAN_MODE="custom"
+          else
+            SCAN_MODE="cf"
+          fi
+
+          # 依据 4 种端口模式设定扫描端口 (默认优先加密端口 tls)
+          if [[ "$INPUT_PORT_MODE" == *"明文"* ]]; then
+            PORTS="plain"
+          elif [[ "$INPUT_PORT_MODE" == *"标准"* ]]; then
+            PORTS="standard"
+          elif [[ "$INPUT_PORT_MODE" == *"自定义"* ]]; then
+            PORTS=$(printf '%s' "$INPUT_CUSTOM_PORTS" | tr -d '[:space:]')
+            [ -z "$PORTS" ] && PORTS="tls"
+          else
+            PORTS="tls"
+          fi
+
+          HOST=$(printf '%s' "$INPUT_HOST" | tr -d '[:space:]')
+          CONCUR=$(printf '%s' "$INPUT_CONCUR" | tr -d '[:space:]')
+          [ -z "$CONCUR" ] && CONCUR="300"
+          PING_CONCUR=$(printf '%s' "$INPUT_PING_CONCUR" | tr -d '[:space:]')
+          [ -z "$PING_CONCUR" ] && PING_CONCUR="2000"
+          PING_TO=$(printf '%s' "$INPUT_PING_TIMEOUT" | tr -d '[:space:]')
+          [ -z "$PING_TO" ] && PING_TO="1.3"
+          HTTP_TO=$(printf '%s' "$INPUT_HTTP_TIMEOUT" | tr -d '[:space:]')
+          [ -z "$HTTP_TO" ] && HTTP_TO="3"
+
+          go build -o rev_scan rev_scan.go
+          ulimit -n 65535 || true
+
+          CMD_ARGS=(-quiet-hits -shard-index "$SHARD_INDEX" -shard-total "$SHARD_TOTAL" -mode "$SCAN_MODE" -ports "$PORTS" -c "$CONCUR" -p "$PING_CONCUR" -pt "$PING_TO" -t "$HTTP_TO" -output "results_${SHARD_INDEX}.txt" -input ip.txt)
+          [ -n "$HOST" ] && CMD_ARGS+=(-host "$HOST")
+
+          set +e
+          timeout -s TERM 330m ./rev_scan "${CMD_ARGS[@]}"
+          rc=$?
+          set -e
+
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]; then
+            echo "[!] 扫描进程异常退出 (exit=$rc)"
+            exit "$rc"
+          fi
+
+      - name: Upload Shard Result Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: "shard-${{ matrix.shard }}"
+          path: "results_${{ matrix.shard }}.txt"
+          if-no-files-found: ignore
+          retention-days: 3
+
+  merge-and-push:
+    needs: [generate-matrix, scan-matrix]
+    if: always() && needs.generate-matrix.result == 'success'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download all shard artifacts
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          path: shards
+
+      - name: Merge and deduplicate results
+        id: merge
+        run: |
+          echo "[*] 开始汇总并去重所有分片结果..."
+          mkdir -p temp_merge
+          find shards -type f -name "results_*.txt" -exec cat {} + > temp_merge/raw_results.txt 2>/dev/null || true
+
+          TOTAL_LINES=$(grep -v '^\s*$' temp_merge/raw_results.txt 2>/dev/null | wc -l || echo 0)
+          echo "[*] 收集到的各分片存活行数: $TOTAL_LINES"
+
+          if [ "$TOTAL_LINES" -gt 0 ]; then
+            grep -v '^\s*$' temp_merge/raw_results.txt | sort -u > results.txt
+            ALIVE_COUNT=$(wc -l < results.txt)
+            echo "[+] 本次收集到存活反代: $ALIVE_COUNT"
+            echo "has_alive=true" >> "$GITHUB_OUTPUT"
+            echo "count=$ALIVE_COUNT" >> "$GITHUB_OUTPUT"
+          else
+            echo "[-] 本次收集到的存活数为 0，不执行更新！"
+            echo "has_alive=false" >> "$GITHUB_OUTPUT"
+            echo "count=0" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Get current date
+        id: date
+        run: |
+          echo "date=$(date -u +'%Y-%m-%d %H:%M:%S UTC')" >> "$GITHUB_OUTPUT"
+
+      - name: Push results back to Private Repository
+        if: steps.merge.outputs.has_alive == 'true'
+        env:
+          MY_PAT: ${{ secrets.MY_PAT }}
+          PRIVATE_REPO: ${{ secrets.PRIVATE_REPO }}
+          SAVE_MODE: ${{ github.event.inputs.save_mode }}
+          CUR_DATE: ${{ steps.date.outputs.date }}
+        run: |
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$MY_PAT" | base64 -w0)"
+          git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" clone --depth 1 "https://github.com/${PRIVATE_REPO}.git" target_repo
+
+          cd target_repo
+          CUR_BRANCH=$(git symbolic-ref --short HEAD)
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+
+          merge_results() {
+            if [[ "$SAVE_MODE" == merge* ]] && [ -f results.txt ]; then
+              cat ../results.txt results.txt | grep -v '^\s*$' | sort -u > results_merged.txt
+              mv results_merged.txt results.txt
+            else
+              cp ../results.txt results.txt
+            fi
+          }
+
+          merge_results
+          git add results.txt
+          if ! git diff --staged --quiet; then
+            git commit -m "Auto-update results.txt (${CUR_DATE})"
+            if ! git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" push origin "HEAD:${CUR_BRANCH}"; then
+              echo "[*] 检测到远端并发更新，重新拉取合并后推送..."
+              git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" fetch origin "${CUR_BRANCH}"
+              git reset --hard "origin/${CUR_BRANCH}"
+              merge_results
+              git add results.txt
+              if ! git diff --staged --quiet; then
+                git commit -m "Auto-update results.txt (${CUR_DATE})"
+                git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" push origin "HEAD:${CUR_BRANCH}"
+              fi
+            fi
+          else
+            echo "[*] 结果无变动，无需提交。"
+          fi
+          cd ..
+          rm -rf target_repo
+
+      - name: Write Run Summary
+        env:
+          TOTAL_SHARDS: ${{ needs.generate-matrix.outputs.total_shards }}
+          GROUP_LABEL: ${{ needs.generate-matrix.outputs.group_label }}
+          ALIVE_COUNT: ${{ steps.merge.outputs.count }}
+        run: |
+          {
+            echo "### 🚀 RevScan 分片执行汇总"
+            echo "- **总分片设置**: \`${TOTAL_SHARDS}\`"
+            echo "- **本次执行分组**: \`${GROUP_LABEL}\`"
+            echo "- **本批去重命中**: \`${ALIVE_COUNT}\` 条"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Clean artifacts and old workflow runs
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+        run: |
+          echo "[*] 销毁本次分片产物与历史运行记录..."
+          TARGET_REPO="${GITHUB_REPOSITORY}"
+
+          gh api --paginate "repos/${TARGET_REPO}/actions/runs/${CURRENT_RUN_ID}/artifacts" --jq '.artifacts[].id' 2>/dev/null | while read -r aid; do
+            if [ -n "$aid" ]; then
+              gh api -X DELETE "repos/${TARGET_REPO}/actions/artifacts/${aid}" >/dev/null 2>&1 || true
+            fi
+          done
+
+          gh run list --repo "$TARGET_REPO" --limit 100 --json databaseId --jq ".[] | select(.databaseId != ${CURRENT_RUN_ID}) | .databaseId" 2>/dev/null | while read -r id; do
+            if [ -n "$id" ]; then
+              gh run delete --repo "$TARGET_REPO" "$id" >/dev/null 2>&1 || true
+            fi
+          done
+          echo "[+] 清理完成！"
